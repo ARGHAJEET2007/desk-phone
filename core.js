@@ -1,0 +1,130 @@
+// What the phone does without its screens: keeps your changes, sends them to Drive, and reads the PC's list. Shared by the page, its background part and the tests.
+(function (root, make) { if (typeof module === 'object' && module.exports) module.exports = make(); else root.Core = make(); })(typeof self !== 'undefined' ? self : this, function () {
+  'use strict';
+  const SCOPE = 'https://www.googleapis.com/auth/drive.file', API = 'https://www.googleapis.com/drive/v3/files', UP = 'https://www.googleapis.com/upload/drive/v3/files', TOKEN = 'https://oauth2.googleapis.com/token', AUTH = 'https://accounts.google.com/o/oauth2/v2/auth';
+  const CHUNK = 4 * 1024 * 1024, BIG = 100e6, HASH = 200e6, FOLDER = 'DesktopWidgets';
+  const oops = (kind, text) => Object.assign(new Error(text), { kind });
+  const hex = (b) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, '0')).join('');
+  const b64 = (b) => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  const rnd = (n) => b64(crypto.getRandomValues(new Uint8Array(n)));
+  const sum = async (blob) => (blob.size > HASH ? '' : hex(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer())));
+
+  // The PC's list with your waiting changes on top. ops: from the oldest to the newest.
+  function view(list, ops, files = [], wants = {}) {
+    const v = JSON.parse(JSON.stringify(list || { applied: [], made: {}, errors: [], ready: [], shelves: [], deadlines: [], todos: [], events: [] })), done = new Set(v.applied), made = v.made || {};
+    const real = (id) => (String(id).startsWith('new:') && made[id.slice(4)]) || id, books = v.shelves.flatMap((s) => s.books || []), secs = v.shelves.flatMap((s) => s.sections || []);
+    const book = (id) => books.find((b) => b.id === real(id)), at = (l, id) => (l || []).find((x) => x.id === real(id) || x.id === id);
+    for (const o of ops) {
+      if (done.has(o.id) || o.failed) continue; const id = 'new:' + o.id, b = o.book && book(o.book), when = o.done ? o.at : null; let x;
+      if (o.do === 'todo-add') v.todos.unshift({ id, title: o.title, date: o.date || null, time: null, done: null, wait: true });
+      else if (o.do === 'deadline-add') v.deadlines.push({ id, title: o.title, date: o.date, time: null, done: null, wait: true });
+      else if (o.do === 'todo-done') { if ((x = at(v.todos, o.on))) Object.assign(x, { done: when, wait: true }); }
+      else if (o.do === 'deadline-done') { if ((x = at(v.deadlines, o.on))) Object.assign(x, { done: when, wait: true }); }
+      else if (o.do === 'item-add') { if (b) b.items.push({ id, title: o.title, date: o.date || null, time: null, done: null, wait: true }); }
+      else if (o.do === 'item-done') { if (b && (x = at(b.items, o.on))) Object.assign(x, { done: when, wait: true }); }
+      else if (o.do === 'note-add') { if (b) b.notes.unshift({ id, title: o.title || 'Note', text: o.text || '', at: o.at, wait: true }); }
+      else if (o.do === 'note-edit') { if (b && (x = at(b.notes, o.on))) Object.assign(x, { title: o.title || 'Note', text: o.text || '', wait: true }); }
+      else if (o.do === 'watch-add') { const s = secs.find((y) => y.id === o.section); if (s) s.items.push({ id, title: o.title, status: 0, url: '', wait: true }); }
+      else if (o.do === 'watch-status') { for (const s of secs) if ((x = at(s.items, o.on))) Object.assign(x, { status: o.status, wait: true }); }
+      else if (o.do === 'file') { if (b) b.files.push({ n: o.name, s: o.size, state: 'waiting', op: o.id }); }
+    }
+    const here = new Set(files), coming = new Set(Object.values(wants).map((w) => w.book + '|' + w.name));
+    for (const b of books) for (const f of b.files) if (!f.state) { const k = b.id + '|' + f.n; f.state = here.has(k) ? 'phone' : coming.has(k) ? 'coming' : 'pc'; }
+    return v;
+  }
+  // Everything with a date that is still open, the nearest first.
+  function deadlines(v) {
+    const all = v.deadlines.map((d) => ({ ...d, book: '', from: '' })); for (const s of v.shelves) for (const b of s.books || []) for (const i of b.items) if (i.date) all.push({ ...i, book: b.id, from: b.code });
+    return all.filter((d) => !d.done).sort((a, b) => (a.date + (a.time || '99')).localeCompare(b.date + (b.time || '99')));
+  }
+
+  // db: get(k), set(k, v), del(k) for small things; queue: all(), put(op), del(id); files: keys(), put(key, x), get(key), del(key)
+  function open({ db, fetch, clientId, home, net = () => '', now = Date.now }) {
+    // ---- sign-in. The code goes back to this page only, and is worth nothing without the check that never leaves the phone.
+    async function begin(silent) {
+      const check = rnd(48), state = rnd(18), plain = await db.get('implicit'); await db.set('signing', { check, state });
+      const p = { client_id: clientId, redirect_uri: home, scope: SCOPE, state, ...(plain ? { response_type: 'token' } : { response_type: 'code', access_type: 'offline', code_challenge: b64(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(check))), code_challenge_method: 'S256' }) };
+      if (silent) p.prompt = 'none'; else if (!plain) p.prompt = 'consent'; return AUTH + '?' + new URLSearchParams(p);
+    }
+    async function token(form) {
+      let r; try { r = await fetch(TOKEN, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ client_id: clientId, ...form }).toString() }); } catch (_) { throw oops('offline', 'no connection'); }
+      let j = {}; try { j = await r.json(); } catch (_) { /* below */ } if (r.ok && j.access_token) return j; throw Object.assign(oops(r.status >= 500 || r.status === 429 ? 'busy' : 'signin', 'sign-in answered ' + r.status), { code: j.error || '', secret: /client_secret/i.test(j.error_description || '') || j.error === 'invalid_client' });
+    }
+    const keep = (j, refresh) => db.set('auth', { access: j.access_token, until: now() + ((Number(j.expires_in) || 3600) - 120) * 1000, refresh: j.refresh_token || refresh || '' });
+    // Google sent you back here. Gives '' when signed in, 'again' to go round once more, or what went wrong.
+    async function finish(url) {
+      const u = new URL(url), p = new URLSearchParams(u.hash.slice(1)); for (const [k, x] of u.searchParams) if (!p.has(k)) p.set(k, x); if (!p.has('state') || !(p.has('code') || p.has('access_token') || p.has('error'))) return null;
+      const s = await db.get('signing'); await db.del('signing'); if (!s || s.state !== p.get('state')) return 'That sign-in was not started here. Try again.'; if (p.has('error')) return p.get('error') === 'access_denied' ? 'You did not allow it on Google\u2019s page.' : 'Sign in to go on.';
+      let j; if (p.has('access_token')) j = { access_token: p.get('access_token'), expires_in: p.get('expires_in'), scope: p.get('scope') };
+      else { try { j = await token({ grant_type: 'authorization_code', code: p.get('code'), code_verifier: s.check, redirect_uri: home }); } catch (e) { if (e.secret) { await db.set('implicit', true); return 'again'; } return e.kind === 'offline' ? 'No internet. Try again when you are online.' : 'Google did not accept the sign-in. Try again.'; } }
+      if (!String(j.scope || '').split(/[ +]/).includes(SCOPE)) return 'The box for Google Drive was not ticked. Sign in again and tick it.'; await keep(j); return '';
+    }
+    async function bearer() {
+      const a = await db.get('auth'); if (!a) throw oops('signin', 'not signed in'); if (a.access && now() < a.until) return a.access; if (!a.refresh) throw oops('signin', 'the sign-in is over');
+      const j = await token({ grant_type: 'refresh_token', refresh_token: a.refresh }); await keep(j, a.refresh); return j.access_token;
+    }
+    async function call(url, o = {}, again = true) {
+      const t = await bearer(); let r; try { r = await fetch(url, { ...o, headers: { ...o.headers, Authorization: 'Bearer ' + t } }); } catch (_) { throw oops('offline', 'no connection'); }
+      if (r.status === 401) { const a = await db.get('auth'); if (a) await db.set('auth', { ...a, until: 0 }); if (again && a && a.refresh) return call(url, o, false); throw oops('signin', 'the sign-in is over'); } if (r.ok || (o.fine || []).includes(r.status)) return r;
+      let why = ''; try { why = (await r.json()).error.errors[0].reason; } catch (_) { /* none given */ } throw oops(/storageQuota/i.test(why) ? 'full' : r.status === 404 ? 'gone' : 'busy', 'Drive answered ' + r.status);
+    }
+    const body = (x) => ({ headers: { 'Content-Type': 'application/json; charset=UTF-8' }, body: JSON.stringify(x) });
+    const find = async (q) => (await (await call(API + '?' + new URLSearchParams({ q: 'trashed=false and ' + q, orderBy: 'createdTime', pageSize: '50', fields: 'files(id,name,modifiedTime,size)' }))).json()).files || [];
+    async function folder() { let id = await db.get('folder'); if (id) return id; const f = (await find("mimeType='application/vnd.google-apps.folder' and name='" + FOLDER + "'"))[0]; id = f ? f.id : (await (await call(API + '?fields=id', { method: 'POST', ...body({ name: FOLDER, mimeType: 'application/vnd.google-apps.folder' }) })).json()).id; await db.set('folder', id); return id; }
+    async function write(name, data) {
+      const mark = 'dw' + rnd(12).replace(/\W/g, ''), text = '--' + mark + '\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n' + JSON.stringify({ name, parents: [await folder()] }) + '\r\n--' + mark + '\r\nContent-Type: application/json\r\n\r\n' + JSON.stringify(data) + '\r\n--' + mark + '--';
+      try { await call(UP + '?uploadType=multipart&fields=id', { method: 'POST', headers: { 'Content-Type': 'multipart/related; boundary=' + mark }, body: text }); } catch (e) { if (e.kind === 'gone') await db.del('folder'); throw e; }
+    }
+    // In pieces of 4 MB. After a break it goes on where Google says it stopped.
+    async function upload(op, tell) {
+      const b = op.blob, size = b.size, put = async (head, part) => { try { return await fetch(op.up, { method: 'PUT', headers: { 'Content-Range': head }, body: part }); } catch (_) { throw oops('offline', 'no connection'); } }; let from = 0, r = null;
+      if (op.up) { r = await put('bytes */' + size); if (r.status === 404 || r.status === 410) { op.up = ''; r = null; } }
+      if (!op.up) { let s; try { s = await call(UP + '?uploadType=resumable&fields=id', { method: 'POST', headers: { 'Content-Type': 'application/json; charset=UTF-8', 'X-Upload-Content-Length': String(size) }, body: JSON.stringify({ name: op.name, parents: [await folder()] }) }); } catch (e) { if (e.kind === 'gone') await db.del('folder'); throw e; } op.up = s.headers.get('location'); if (!op.up) throw oops('busy', 'no upload address'); await db.queue.put(op); }
+      for (;;) {
+        if (r) { if (r.ok) return (await r.json()).id; if (r.status !== 308) { op.up = ''; await db.queue.put(op); throw oops('busy', 'the upload stopped with ' + r.status); } const m = /-(\d+)$/.exec(r.headers.get('range') || ''); from = m ? Number(m[1]) + 1 : 0; }
+        tell(op, size ? from / size : 0); const to = Math.min(size, from + CHUNK); r = await put(size ? 'bytes ' + from + '-' + (to - 1) + '/' + size : 'bytes */0', b.slice(from, to));
+      }
+    }
+    // One change you made. It is written on the phone first, so it is never lost.
+    let last = 0;
+    async function add(what) { last = Math.max(last + 1, now()); const op = { dw: 1, id: rnd(16), n: last, at: now(), ...what }; if (op.blob) op.size = op.blob.size; if (op.do === 'want') await db.set('wants', { ...await db.get('wants'), [op.id]: { book: op.book, name: op.name, at: now() } }); await db.queue.put(op); return op; }
+    const holds = async (op) => op.blob && op.size > BIG && op.wifi && net() !== 'wifi' && net() !== '';
+
+    // One round: send, read, fetch what the PC put ready. tell(op, part) while something large is sent.
+    async function sync(tell = () => {}) {
+      for (const op of await db.queue.all()) {
+        if (op.sent || op.failed || await holds(op)) continue;
+        if (op.do === 'file' && !op.drive) { if (op.sha === undefined) { op.sha = await sum(op.blob); await db.queue.put(op); } op.drive = await upload(op, tell); await db.queue.put(op); }
+        const { blob, up, drive, sent, wifi, ...plain } = op; await write('change-' + op.id + '.json', op.do === 'file' ? { ...plain, blob: drive } : plain); op.sent = true; await db.queue.put(op);
+      }
+      const f = (await find("name='list.json'")).sort((a, b) => b.modifiedTime.localeCompare(a.modifiedTime))[0]; let list = await db.get('list');
+      if (f && (await db.get('listAt')) !== f.id + f.modifiedTime) { const j = await (await call(API + '/' + f.id + '?alt=media')).json(); if (j && j.dw === 1 && Array.isArray(j.shelves)) { list = j; await db.set('list', j); await db.set('listAt', f.id + f.modifiedTime); } }
+      if (!list) return { list: null };
+      const applied = new Set(list.applied), wants = { ...await db.get('wants') }; let changed = false;
+      for (const op of await db.queue.all()) if (applied.has(op.id)) {
+        const bad = list.errors.find((e) => e.id === op.id); if (op.do === 'want' && bad) { delete wants[op.id]; changed = true; }
+        if (bad && !op.failed) await db.queue.put({ ...op, failed: bad.text }); else if (!bad) await db.queue.del(op.id);
+      }
+      for (const r of list.ready) {
+        const w = wants[r.want]; if (!w) continue; let res; try { res = await call(API + '/' + encodeURIComponent(r.id) + '?alt=media'); } catch (e) { if (e.kind !== 'gone') throw e; delete wants[r.want]; changed = true; continue; }
+        let blob; try { blob = await res.blob(); } catch (_) { throw oops('offline', 'the download stopped'); } if (blob.size !== r.size || (r.sha && blob.size <= HASH && await sum(blob) !== r.sha)) throw oops('busy', 'the download was not complete');
+        await db.files.put(w.book + '|' + w.name, { blob, name: r.name, size: r.size, at: now() }); delete wants[r.want]; changed = true; await db.set('wants', wants);
+        await call(API + '/' + encodeURIComponent(r.id), { method: 'DELETE', fine: [404] }); await add({ do: 'got', want: r.want });
+      }
+      const queued = new Set((await db.queue.all()).map((o) => o.id)), ready = new Set(list.ready.map((r) => r.want)); for (const k of Object.keys(wants)) if (applied.has(k) && !queued.has(k) && !ready.has(k)) { delete wants[k]; changed = true; }
+      if (changed) await db.set('wants', wants); await db.set('synced', now()); return { list, more: (await db.queue.all()).some((o) => !o.sent && !o.failed) };
+    }
+    return { begin, finish, add, sync, signedIn: async () => !!(await db.get('auth')), needs: async () => { const a = await db.get('auth'); return !a || (!a.refresh && now() >= a.until); },
+      signOut: async () => { const a = await db.get('auth'); await db.del('auth'); for (const k of ['list', 'listAt', 'folder', 'wants']) await db.del(k); if (a) await fetch('https://oauth2.googleapis.com/revoke', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'token=' + encodeURIComponent(a.refresh || a.access) }).catch(() => {}); },
+      retry: async (op) => { const { failed, sent, drive, up, sha, ...x } = op; await db.queue.del(op.id); return add({ ...x, id: rnd(16) }); } };
+  }
+
+  // The phone's own storage.
+  function store(name = 'desktopwidgets') {
+    let base; const ready = () => base || (base = new Promise((yes, no) => { const r = indexedDB.open(name, 1); r.onupgradeneeded = () => { for (const s of ['kv', 'queue', 'files', 'inbox']) r.result.createObjectStore(s); }; r.onsuccess = () => yes(r.result); r.onerror = () => { base = null; no(r.error); }; }));
+    const run = async (s, mode, f) => { const d = await ready(); return new Promise((yes, no) => { const t = d.transaction(s, mode), q = f(t.objectStore(s)); t.oncomplete = () => yes(q && q.result); t.onerror = t.onabort = () => no(t.error); }); };
+    const kit = (s) => ({ get: (k) => run(s, 'readonly', (o) => o.get(k)), put: (k, v) => run(s, 'readwrite', (o) => o.put(v, k)), del: (k) => run(s, 'readwrite', (o) => o.delete(k)), keys: () => run(s, 'readonly', (o) => o.getAllKeys()), all: () => run(s, 'readonly', (o) => o.getAll()) }), kv = kit('kv'), q = kit('queue');
+    return { get: kv.get, set: kv.put, del: kv.del, queue: { all: async () => (await q.all()).sort((a, b) => a.n - b.n), put: (op) => q.put(op.id, op), del: q.del }, files: kit('files'), inbox: kit('inbox') };
+  }
+  return { view, deadlines, open, store, BIG };
+});
