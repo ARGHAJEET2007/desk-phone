@@ -24,7 +24,8 @@
       else if (o.do === 'item-done') { if (b && (x = at(b.items, o.on))) Object.assign(x, { done: when, wait: true }); }
       else if (o.do === 'note-add') { if (b) b.notes.unshift({ id, title: o.title || 'Note', text: o.text || '', at: o.at, wait: true }); }
       else if (o.do === 'note-edit') { if (b && (x = at(b.notes, o.on))) Object.assign(x, { title: o.title || 'Note', text: o.text || '', wait: true }); }
-      else if (o.do === 'watch-add') { const s = secs.find((y) => y.id === o.section); if (s) s.items.push({ id, title: o.title, status: 0, url: '', wait: true }); }
+      else if (o.do === 'watch-add') { const s = secs.find((y) => y.id === o.section); if (s) s.items.push({ id, title: o.show || o.title, status: 0, url: o.url || '', wait: true }); }
+      else if (o.do === 'rename-file') { if (b && (x = b.files.find((f) => f.n === o.name))) Object.assign(x, { n: o.to, wait: true }); }
       else if (o.do === 'watch-status') { for (const s of secs) if ((x = at(s.items, o.on))) Object.assign(x, { status: o.status, wait: true }); }
       else if (o.do === 'file') { if (b) b.files.push({ n: o.name, s: o.size, state: 'waiting', op: o.id }); }
     }
@@ -32,6 +33,13 @@
     for (const b of books) for (const f of b.files) if (!f.state) { const k = b.id + '|' + f.n; f.state = here.has(k) ? 'phone' : coming.has(k) ? 'coming' : 'pc'; }
     return v;
   }
+  // A new name for a file; its ending stays. '' when nothing was typed.
+  const ending = (n) => (/\.[^.\s]{1,15}$/.exec(n) || [''])[0];
+  function rename(old, typed) { const e = ending(old); let t = String(typed || '').trim(); if (e && t.toLowerCase().endsWith(e.toLowerCase())) t = t.slice(0, -e.length); t = t.replace(/[<>:"/\\|?*\u0000-\u001f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120); return /[\p{L}\p{N}]/u.test(t) ? t + e : ''; }
+  // What makes two searches the same one.
+  const lookKey = (kind, x) => kind + '|' + (x.url || '') + '|' + x.title;
+  // The picture YouTube has for a video.
+  function videoPic(url) { let u; try { u = new URL(url); } catch (_) { return ''; } const h = u.hostname.replace(/^(www|m|music)\./, ''), id = h === 'youtu.be' ? u.pathname.slice(1) : h === 'youtube.com' ? u.searchParams.get('v') || (/^\/(?:shorts|live)\/([\w-]+)/.exec(u.pathname) || [])[1] : ''; return /^[\w-]{6,20}$/.test(id || '') ? 'https://i.ytimg.com/vi/' + id + '/mqdefault.jpg' : ''; }
   // Everything with a date that is still open, the nearest first.
   function deadlines(v) {
     const all = v.deadlines.map((d) => ({ ...d, book: '', from: '' })); for (const s of v.shelves) for (const b of s.books || []) for (const i of b.items) if (i.date) all.push({ ...i, book: b.id, from: b.code });
@@ -90,6 +98,36 @@
     async function add(what) { last = Math.max(last + 1, now()); const op = { dw: 1, id: rnd(16), n: last, at: now(), ...what }; if (op.blob) op.size = op.blob.size; if (op.do === 'want') await db.set('wants', { ...await db.get('wants'), [op.id]: { book: op.book, name: op.name, at: now() } }); await db.queue.put(op); return op; }
     const holds = async (op) => op.blob && op.size > BIG && op.wifi && net() !== 'wifi' && net() !== '';
 
+    async function moveFile(book, from, to) { if (from === to) return; const x = await db.files.get(book + '|' + from); if (!x) return; await db.files.put(book + '|' + to, { ...x, name: to }); await db.files.del(book + '|' + from); }
+    // The phone looks for a picture itself, in the same places as the PC, so the PC can be off. Each name is looked for once.
+    // Watch, find: see watch.js and pictures.js. Gives true when something new was found.
+    async function look(Watch, find) {
+      const v = view(await db.get('list'), await db.queue.all()), own = { ...await db.get('own') }, need = new Map(), have = new Set(await db.get('covers') || []); let news = false;
+      for (const sh of v.shelves) for (const c of sh.sections || []) for (const x of c.items) if (!have.has(x.pic) && !x.none) need.set(lookKey(c.kind, x), { x, c });
+      for (const k of Object.keys(own)) if (!need.has(k)) { delete own[k]; await db.del('own:' + k); }
+      await db.set('own', own);
+      for (const [k, { x, c }] of need) {
+        const was = own[k]; if (was && (!was.bad || was.bad >= 5 || now() - was.at < 3600000)) continue; let r = null;
+        try {
+          const vid = videoPic(x.url), name = Watch.lookFor(x); if (vid) r = { image: vid, found: '' }; else if (name && c.kind !== 'ask' && !Watch.isVideo(x.url)) r = await find.find(name, c.kind, Watch.thing(c.name));
+          let blob = null, addr = r ? r.image.replace(/^(https:\/\/covers\.openlibrary\.org\/.+)-L\.jpg$/, '$1-M.jpg') : '';
+          // Some places only let a page show a picture, not keep it. Then its address is kept, and it shows while you are online.
+          if (addr) { try { const g = await fetch(addr, { credentials: 'omit', signal: AbortSignal.timeout(20000) }); if (g.ok) { const b = await g.blob(); if (/^image\//.test(b.type) && b.size > 500 && b.size < 4e6) blob = b; } } catch (_) { /* shown from its address */ } }
+          if (blob) await db.set('own:' + k, blob); own[k] = { at: now(), found: r ? r.found || '' : '', addr: blob ? '' : addr, kept: !!blob }; if (r) news = true;
+        } catch (_) { own[k] = { at: now(), bad: ((was && was.bad) || 0) + 1 }; }
+        await db.set('own', own);
+      }
+      return news;
+    }
+    // Watchlist pictures: only the ones this phone does not have yet, four at a time. One that is missing never stops the rest.
+    async function covers(list) {
+      const all = new Map(); for (const s of list.shelves) for (const c of s.sections || []) for (const x of c.items) if (x.pic && x.picId) all.set(x.pic, x.picId);
+      const have = new Set(await db.get('covers') || []), todo = [...all].filter(([n]) => !have.has(n)), note = () => db.set('covers', [...have]);
+      for (const n of [...have]) if (!all.has(n)) { await db.del('cover:' + n); have.delete(n); } await note();
+      for (let i = 0; i < todo.length; i += 4) {
+        await Promise.all(todo.slice(i, i + 4).map(async ([n, id]) => { let r; try { r = await call(API + '/' + encodeURIComponent(id) + '?alt=media'); } catch (e) { if (e.kind === 'offline' || e.kind === 'signin') throw e; return; } let b; try { b = await r.arrayBuffer(); } catch (_) { throw oops('offline', 'the download stopped'); } if (b.byteLength) { await db.set('cover:' + n, new Blob([b], { type: 'image/jpeg' })); have.add(n); } })); await note();
+      }
+    }
     // One round: send, read, fetch what the PC put ready. tell(op, part) while something large is sent.
     async function sync(tell = () => {}) {
       for (const op of await db.queue.all()) {
@@ -102,7 +140,7 @@
       if (!list) return { list: null };
       const applied = new Set(list.applied), wants = { ...await db.get('wants') }; let changed = false;
       for (const op of await db.queue.all()) if (applied.has(op.id)) {
-        const bad = list.errors.find((e) => e.id === op.id); if (op.do === 'want' && bad) { delete wants[op.id]; changed = true; }
+        const bad = list.errors.find((e) => e.id === op.id); if (op.do === 'rename-file' && !op.failed) await moveFile(op.book, op.to, bad ? op.name : (list.made || {})[op.id] || op.to);      // the copy on this phone goes by the name the PC gave it if (op.do === 'want' && bad) { delete wants[op.id]; changed = true; }
         if (bad && !op.failed) await db.queue.put({ ...op, failed: bad.text }); else if (!bad) await db.queue.del(op.id);
       }
       for (const r of list.ready) {
@@ -112,10 +150,10 @@
         await call(API + '/' + encodeURIComponent(r.id), { method: 'DELETE', fine: [404] }); await add({ do: 'got', want: r.want });
       }
       const queued = new Set((await db.queue.all()).map((o) => o.id)), ready = new Set(list.ready.map((r) => r.want)); for (const k of Object.keys(wants)) if (applied.has(k) && !queued.has(k) && !ready.has(k)) { delete wants[k]; changed = true; }
-      if (changed) await db.set('wants', wants); await db.set('synced', now()); return { list, more: (await db.queue.all()).some((o) => !o.sent && !o.failed) };
+      if (changed) await db.set('wants', wants); await covers(list); await db.set('synced', now()); return { list, more: (await db.queue.all()).some((o) => !o.sent && !o.failed) };
     }
-    return { begin, finish, add, sync, signedIn: async () => !!(await db.get('auth')), needs: async () => { const a = await db.get('auth'); return !a || (!a.refresh && now() >= a.until); },
-      signOut: async () => { const a = await db.get('auth'); await db.del('auth'); for (const k of ['list', 'listAt', 'folder', 'wants']) await db.del(k); if (a) await fetch('https://oauth2.googleapis.com/revoke', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'token=' + encodeURIComponent(a.refresh || a.access) }).catch(() => {}); },
+    return { begin, finish, add, sync, look, moveFile, signedIn: async () => !!(await db.get('auth')), needs: async () => { const a = await db.get('auth'); return !a || (!a.refresh && now() >= a.until); },
+      signOut: async () => { const a = await db.get('auth'); await db.del('auth'); for (const k of ['list', 'listAt', 'folder', 'wants']) await db.del(k); for (const n of await db.get('covers') || []) await db.del('cover:' + n); await db.del('covers'); for (const k of Object.keys(await db.get('own') || {})) await db.del('own:' + k); await db.del('own'); if (a) await fetch('https://oauth2.googleapis.com/revoke', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: 'token=' + encodeURIComponent(a.refresh || a.access) }).catch(() => {}); },
       retry: async (op) => { const { failed, sent, drive, up, sha, ...x } = op; await db.queue.del(op.id); return add({ ...x, id: rnd(16) }); } };
   }
 
@@ -126,5 +164,5 @@
     const kit = (s) => ({ get: (k) => run(s, 'readonly', (o) => o.get(k)), put: (k, v) => run(s, 'readwrite', (o) => o.put(v, k)), del: (k) => run(s, 'readwrite', (o) => o.delete(k)), keys: () => run(s, 'readonly', (o) => o.getAllKeys()), all: () => run(s, 'readonly', (o) => o.getAll()) }), kv = kit('kv'), q = kit('queue');
     return { get: kv.get, set: kv.put, del: kv.del, queue: { all: async () => (await q.all()).sort((a, b) => a.n - b.n), put: (op) => q.put(op.id, op), del: q.del }, files: kit('files'), inbox: kit('inbox') };
   }
-  return { view, deadlines, open, store, BIG };
+  return { view, deadlines, rename, ending, lookKey, videoPic, open, store, BIG };
 });
