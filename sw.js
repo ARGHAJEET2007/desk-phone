@@ -1,6 +1,6 @@
 // Keeps the app itself on the phone so it opens without internet, takes what other apps share with it, and sends waiting changes in the background.
 importScripts('config.js', 'core.js', 'watch.js', 'pictures.js');
-const V = 'dw-0.17.0', SHELL = ['./', 'app.js', 'core.js', 'watch.js', 'pictures.js', 'config.js', 'manifest.webmanifest', 'sora.woff2', 'icon-192.png'];
+const V = 'dw-0.19.0', SHELL = ['./', 'app.js', 'core.js', 'watch.js', 'pictures.js', 'config.js', 'manifest.webmanifest', 'sora.woff2', 'icon-192.png'];
 const db = Core.store(), home = new URL('./', self.registration.scope).href, core = Core.open({ db, fetch: (u, o) => fetch(u, o), clientId: self.CLIENT_ID, home, net: () => (navigator.connection && navigator.connection.type) || '' });
 self.addEventListener('install', (e) => { e.waitUntil(caches.open(V).then((c) => c.addAll(SHELL.map((u) => new Request(u, { cache: 'reload' })))).then(() => self.skipWaiting())); });
 self.addEventListener('activate', (e) => { e.waitUntil(caches.keys().then((k) => Promise.all(k.filter((x) => x !== V).map((x) => caches.delete(x)))).then(() => self.clients.claim())); });
@@ -16,4 +16,4 @@ async function shared(req) {
   } catch (_) { return Response.redirect(home + '?share=failed', 303); }
   return Response.redirect(home + '?share=1', 303);
 }
-self.addEventListener('sync', (e) => { if (e.tag === 'send' && self.CLIENT_ID) e.waitUntil(navigator.locks.request('dw-sync', () => core.sync()).then(() => navigator.locks.request('dw-look', () => core.look(Watch, openPictures((u, o) => fetch(u, o), '', true)))).then(async () => { for (const c of await self.clients.matchAll()) c.postMessage('synced'); })); });
+self.addEventListener('sync', (e) => { if (e.tag === 'send' && self.CLIENT_ID) e.waitUntil(navigator.locks.request('dw-sync', async () => { const r = await core.sync(); if (r.held) { await new Promise((y) => setTimeout(y, Math.min(r.held, 8000) + 50)); await core.sync(); } }).then(() => navigator.locks.request('dw-look', () => core.look(Watch, openPictures((u, o) => fetch(u, o), '', true)))).then(async () => { for (const c of await self.clients.matchAll()) c.postMessage('synced'); })); });
